@@ -491,7 +491,10 @@ async function loadList(reset) {
       fields: 'nextPageToken,files(' + FILE_FIELDS + ')',
       supportsAllDrives: true, includeItemsFromAllDrives: true,
     });
-    const files = (r.files || []).filter((f) => !isHiddenItem(f));
+    // порядок: папки → видео 16:9 и VR → видео других форматов (вертикальные, квадратные…); внутри — как пришло (по имени)
+    const rank = (f) => (kindOf(f) === FOLDER ? 0 : kindOf(f).startsWith('video/') && thumbAspect(f) ? 2 : 1);
+    const files = (r.files || []).filter((f) => !isHiddenItem(f))
+      .map((f, i) => [f, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map((x) => x[0]);
     nav.items.push(...files);
     nav.pageToken = r.nextPageToken || null;
     renderItems(files);
