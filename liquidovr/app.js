@@ -347,20 +347,34 @@ async function probeFormat(f) {
   return meta || {};
 }
 // Плоские видео (16:9, 4:3, 32:9) по пропорциям кадра — чтобы обычные фильмы не попадали в купол 180°
+// VR-видео бывают только 2:1 (180° SBS, 360°) и большие 1:1 (360° Top-Bottom, от 2880 px).
+// Всё остальное — вертикальные 9:16, квадратные 1:1 из телефона, 4:3, 16:9, 21:9 — обычное 2D-видео.
 function aspectGuess(f) {
   const vm = f.videoMediaMetadata;
   if (!vm?.width || !vm?.height) return null;
   const r = vm.width / vm.height;
   if (r > 3.3 && r < 3.8) return { projection: 'flat', stereo: 'sbs' };   // Full-SBS 3D-фильм 32:9
-  if ((r > 1.25 && r < 1.45) || (r > 1.6 && r < 1.9) || (r > 2.25 && r < 2.5)) return { projection: 'flat', stereo: 'mono' };
-  if (r > 0.95 && r < 1.05) return { stereo: 'tb' };                       // 1:1 — VR Top-Bottom
-  return null;                                                              // 2:1 — VR180 SBS / 360 → по умолчанию
+  if (r >= 1.9 && r <= 2.25 && vm.width >= 2000) return null;               // 2:1 — VR180 SBS / 360 → по умолчанию
+  if (r > 0.95 && r < 1.05 && Math.min(vm.width, vm.height) >= 2880) return { stereo: 'tb' };   // большое 1:1 — VR Top-Bottom
+  return { projection: 'flat', stereo: 'mono' };
+}
+// Пропорции кадра, которые не бывают у VR-видео (вертикальное, маленькое квадратное…)
+function flatShape(f) {
+  const vm = f.videoMediaMetadata;
+  if (!vm?.width || !vm?.height) return false;
+  const r = vm.width / vm.height;
+  return r < 0.95 || (r < 1.05 && Math.min(vm.width, vm.height) < 2880);
 }
 
 function fileFormat(f) {
-  const saved = LS.get('liquido.fmt.' + f.id, null);
+  let saved = LS.get('liquido.fmt.' + f.id, null);
+  // раньше такие видео по ошибке открывались как VR и формат запомнился — если его не выбирали вручную, забываем
+  if (saved && !saved.userFmt && saved.projection && saved.projection !== 'flat' && flatShape(f)) {
+    const { projection, stereo, swap, view, fisheyeFov, ...rest } = saved;   // eslint-disable-line no-unused-vars
+    saved = rest;
+  }
   const det = detectFormat(f.name);
-  const guess = !saved && !det.marked ? aspectGuess(f) : null;
+  const guess = !saved?.projection && !det.marked ? aspectGuess(f) : null;
   // метка стерео в имени (_SBS, _TB…) важнее догадки по пропорциям кадра
   const keep = det.stereoMarked ? { stereo: det.stereo, swap: det.swap } : {};
   return { ...det, ...(guess || {}), ...keep, guessed: !!guess, view: '3d', zoom: prefs.zoom, height: 0, ...(saved || {}) };
@@ -422,6 +436,7 @@ function currentQuery() {
 
 async function loadList(reset) {
   if (nav.loading) return;
+  if (nav.source === 'local') return showLocalList();
   if (!account) {
     $('#list').replaceChildren();
     renderCrumbs();
@@ -499,7 +514,7 @@ function slimFile(f) {
   return { id, name, size, mimeType, videoMediaMetadata };
 }
 function addHistory(f) {
-  if (!f?.id || String(f.id).startsWith('demo:')) return;
+  if (!f?.id || /^(demo|local):/.test(String(f.id))) return;
   const e = { ...slimFile(f), opened: Date.now() };
   LS.set('liquido.history', [e, ...LS.get('liquido.history', []).filter((x) => x.id !== f.id)].slice(0, HISTORY_MAX));
   serverJSON('api/history/add?f=' + encodeURIComponent(JSON.stringify(slimFile(f)))).catch(() => {});
@@ -766,6 +781,149 @@ function afterLibraryChange(fileId) {
   if (current && targetOf(current).id === fileId) renderNowTags();
 }
 
+// ── Удаление: в корзину Google Диска (восстановить можно 30 дней) ──
+async function trashDriveItem(f) {
+  if (!canWriteOrHint()) return;
+  const isFolder = kindOf(f) === FOLDER && f.mimeType !== SHORTCUT;
+  const ok = await org.confirmDlg({
+    title: 'Удалить «' + f.name + '»?',
+    text: (isFolder ? 'Папка со всем содержимым попадёт' : 'Видео попадёт') +
+      ' в корзину Google Диска. Восстановить можно на drive.google.com → «Корзина» в течение 30 дней.',
+    ok: 'Удалить', danger: true,
+  });
+  if (!ok) return;
+  try {
+    await driveWrite('PATCH', '/files/' + encodeURIComponent(f.id), { supportsAllDrives: true, fields: 'id' }, { trashed: true });
+    if (!isFolder && f.mimeType !== SHORTCUT) await libraryOp('file-forget', { fileId: f.id }).catch(() => {});
+    LS.set('liquido.history', LS.get('liquido.history', []).filter((x) => x.id !== f.id));
+    LS.del('liquido.pos.' + f.id);
+    if (LS.get('liquido.last', null)?.f?.id === f.id) LS.del('liquido.last');
+    flash('«' + f.name + '» перемещено в корзину Google Диска');
+    if (current && targetOf(current).id === targetOf(f).id) showBrowser();
+    loadList(true);
+  } catch (e) { flash(e.message, true); }
+}
+
+// ── Видео из памяти устройства (Quest: Download, Movies…): играет прямо с устройства, без сети и Google ──
+// Браузер не даёт сайту читать память сам — файлы выбираются через окно выбора и живут до закрытия приложения.
+const localFiles = [];
+let localInput = null;
+function pickLocalVideos() {
+  if (!localInput) {
+    localInput = document.createElement('input');
+    localInput.type = 'file';
+    localInput.multiple = true;
+    localInput.accept = 'video/*,.mkv,.mp4,.mov,.webm,.m4v';
+    localInput.hidden = true;
+    localInput.addEventListener('change', () => { addLocalFiles([...localInput.files]); localInput.value = ''; });
+    document.body.append(localInput);
+  }
+  localInput.click();
+}
+function localKey(file) {   // постоянный ключ файла: позиция и формат запоминаются между запусками
+  let h = 0;
+  for (const ch of file.name + '|' + file.size) h = (h * 31 + ch.charCodeAt(0)) | 0;
+  return (h >>> 0).toString(36) + file.size.toString(36);
+}
+function probeLocal(url) {
+  return new Promise((resolve) => {
+    const v = document.createElement('video');
+    v.preload = 'metadata';
+    v.muted = true;
+    const done = (m) => { resolve(m); v.removeAttribute('src'); v.load(); };
+    v.onloadedmetadata = () => done({ width: v.videoWidth, height: v.videoHeight, durationMillis: isFinite(v.duration) ? String(Math.round(v.duration * 1000)) : undefined });
+    v.onerror = () => done(null);
+    setTimeout(() => done(null), 8000);
+    v.src = url;
+  });
+}
+async function addLocalFiles(files) {
+  listStatus('Читаю файлы…');
+  for (const file of files) {
+    if (!/^video\//.test(file.type) && !/\.(mp4|m4v|mkv|webm|mov)$/i.test(file.name)) continue;
+    if (localFiles.some((x) => x.localFile.name === file.name && x.localFile.size === file.size)) continue;
+    const f = { id: 'local:' + localKey(file), name: file.name, size: String(file.size), mimeType: file.type || guessMime({ name: file.name }), localFile: file, url: URL.createObjectURL(file) };
+    const meta = await probeLocal(f.url);
+    if (meta) f.videoMediaMetadata = meta;
+    localFiles.push(f);
+  }
+  if (nav.source === 'local') showLocalList();
+}
+function showLocalList() {
+  nav.items = localFiles.slice();
+  nav.pageToken = null;
+  $('#list').replaceChildren();
+  renderCrumbs();
+  renderItems(nav.items);
+  updateCount();
+  listStatus(localFiles.length ? '' : 'Нажмите «Выбрать видео…» и укажите файлы в памяти устройства (на Quest — Download, Movies и другие папки). ' +
+    'Видео играет прямо с устройства — без интернета и Google Диска. Список хранится до закрытия приложения.');
+  $('#btnMore').hidden = true;
+  syncUploadBtn();
+  ui?.redraw();
+}
+// область кадра для превью — как на ПК-сервере: один глаз, для 180°/360° — центр обзора
+function thumbRegion(fmt, vw, vh) {
+  let sx = 0, sy = 0, sw = vw, sh = vh;
+  if (fmt.stereo === 'sbs') sw = vw / 2; else if (fmt.stereo === 'tb') sh = vh / 2;
+  if (fmt.projection !== 'flat') {
+    const kw = fmt.projection === '360' ? 0.32 : 0.6, kh = 0.55;
+    sx += (sw - sw * kw) / 2; sy += (sh - sh * kh) / 2; sw *= kw; sh *= kh;
+  }
+  return { sx, sy, sw, sh };
+}
+async function makeLocalThumb(f) {
+  const v = document.createElement('video');
+  v.muted = true;
+  v.preload = 'auto';
+  try {
+    v.src = f.url;
+    await new Promise((res, rej) => { v.onloadedmetadata = res; v.onerror = rej; setTimeout(rej, 10000); });
+    v.currentTime = (isFinite(v.duration) ? v.duration : 20) * 0.4;
+    await new Promise((res, rej) => { v.onseeked = res; v.onerror = rej; setTimeout(rej, 15000); });
+    const { sx, sy, sw, sh } = thumbRegion(fileFormat(f), v.videoWidth, v.videoHeight);
+    const na = thumbAspect(f);
+    const cv = document.createElement('canvas');
+    cv.width = na ? (na >= 1 ? 640 : Math.round(640 * na)) : 640;
+    cv.height = na ? (na >= 1 ? Math.round(640 / na) : 640) : 360;
+    const g = cv.getContext('2d');
+    if (na) g.drawImage(v, sx, sy, sw, sh, 0, 0, cv.width, cv.height); else coverDraw(g, v, sx, sy, sw, sh, cv.width, cv.height);
+    const blob = await new Promise((res) => cv.toBlob(res, 'image/jpeg', 0.85));
+    return blob ? URL.createObjectURL(blob) : null;
+  } catch { return null; } finally { v.removeAttribute('src'); v.load(); }
+}
+function attachLocalThumb(thumbEl, f) {
+  thumbEl._loadThumb = () => queueThumb(async () => {
+    if (!f.thumbUrl) f.thumbUrl = await makeLocalThumb(f);
+    if (!f.thumbUrl) return false;
+    const img = new Image();
+    img.alt = '';
+    img.onload = () => { thumbEl.append(img); requestAnimationFrame(() => img.classList.add('loaded')); };
+    img.src = f.thumbUrl;
+    return true;
+  });
+  if (thumbObserver) thumbObserver.observe(thumbEl); else thumbEl._loadThumb();
+}
+function playLocalFile(f) {
+  playQueue = localFiles.slice();
+  current = f;
+  const fmt = fileFormat(f);
+  Object.assign(state, { projection: fmt.projection, stereo: fmt.stereo, swap: fmt.swap, zoom: fmt.zoom ?? prefs.zoom, height: fmt.height || 0, view: fmt.view || '3d', fisheyeFov: fmt.fisheyeFov || null, userFmt: !!fmt.userFmt });
+  showPlayer();
+  $('#nowTitle').textContent = f.name;
+  currentSrc = f.url;
+  startVideo(f.url, LS.get('liquido.pos.' + f.id, 0));
+}
+// Превью в пропорциях видео: для обычных (2D) видео, чей кадр не 16:9 — вертикальных, квадратных, 4:3
+function thumbAspect(f) {
+  const vm = f.videoMediaMetadata;
+  if (!vm?.width || !vm?.height) return null;
+  const fmt = fileFormat(f);
+  if (fmt.projection !== 'flat' || fmt.stereo !== 'mono') return null;
+  const r = vm.width / vm.height;
+  return Math.abs(r - 16 / 9) > 0.1 ? r : null;
+}
+
 // ── меню «⋯» для карточки (или для открытого видео) ──
 function itemMenu(f, anchor) {
   const I = ICONS;
@@ -799,6 +957,7 @@ function itemMenu(f, anchor) {
   if (customThumbs[id]) {
     items.push({ label: k === FOLDER ? 'Вернуть обычную обложку' : 'Вернуть обычное превью', icon: I.image, run: () => resetCustomThumb(id) });
   }
+  items.push(null, { label: 'Удалить', icon: I.trash, danger: true, run: () => trashDriveItem(f) });
   org.showMenu(anchor, items, f.name);
 }
 
@@ -831,6 +990,7 @@ function renderVirtualCard(card, f, info, meta) {
 }
 // «⋯», правый клик и теги под названием
 function decorateCard(card, f) {
+  if (f.localFile) return;   // видео с устройства: на Google Диске его нет — меню не нужно
   const more = document.createElement('span');
   more.className = 'more';
   more.setAttribute('role', 'button');
@@ -880,6 +1040,8 @@ function syncUploadBtn() {
   if (ch) ch.hidden = !(nav.source === 'history' && !nav.stack.length && nav.items.length);
   const nf = $('#btnNewFolder');
   if (nf) nf.hidden = !account || !uploadTarget();
+  const pl = $('#btnPickLocal');
+  if (pl) pl.hidden = nav.source !== 'local';
   const np = $('#btnNewPlaylist');
   if (np) np.hidden = !account || nav.source !== 'playlists' || !!nav.virt;
   const b = $('#btnUpload');
@@ -910,7 +1072,7 @@ function renderCrumbs() {
   syncUploadBtn();
   const c = $('#crumbs');
   c.replaceChildren();
-  const label = { history: 'История', playlists: 'Плейлисты', tags: 'Теги', search: 'Поиск: ' + nav.query }[nav.source];
+  const label = { history: 'История', playlists: 'Плейлисты', tags: 'Теги', local: 'С устройства', search: 'Поиск: ' + nav.query }[nav.source];
   $('#folderTitle').textContent = nav.virt ? (nav.virt.kind === 'tag' ? '# ' + nav.virt.name : nav.virt.name)
     : nav.stack.length ? nav.stack[nav.stack.length - 1].name : (label || 'Мой диск');
   updateCount();
@@ -964,12 +1126,13 @@ async function loadCustomThumbs() {
 }
 function ownThumbUrl(f) {
   if (customThumbs[f.id]) return customThumbUrl(f.id);
-  const key = 'liquido.thumb.' + f.id;
+  const na = thumbAspect(f);
+  const key = (na ? 'liquido.thumbN.' : 'liquido.thumb.') + f.id;
   let q = LS.get(key, null);
   if (!q) {
     const fmt = fileFormat(f);
     const dur = (f.videoMediaMetadata?.durationMillis || 0) / 1000;
-    q = `v=2&proj=${fmt.projection}&stereo=${fmt.stereo}&dur=${dur.toFixed(1)}`;
+    q = `v=2&proj=${fmt.projection}&stereo=${fmt.stereo}&dur=${dur.toFixed(1)}` + (na ? '&fit=native' : '');
     LS.set(key, q);
   }
   return `${PC_BASE}thumb/${encodeURIComponent(f.id)}.jpg?${q}`;
@@ -1171,6 +1334,8 @@ function renderItems(files) {
       const durS = (vm?.durationMillis || 0) / 1000;
       if (isVideo) {
         const fmt = fileFormat(f);
+        const na = thumbAspect(f);
+        if (na) thumb.style.aspectRatio = String(na);   // вертикальное / квадратное видео — карточка его формата
         const b = document.createElement('span');
         b.className = 'badge';
         b.textContent = formatLabel(fmt);
@@ -1186,7 +1351,8 @@ function renderItems(files) {
         ph.className = 'play-hint';
         ph.innerHTML = ICONS.play;
         thumb.append(ph);
-        if (f.mimeType !== SHORTCUT) attachThumb(thumb, f);
+        if (f.localFile) attachLocalThumb(thumb, f);
+        else if (f.mimeType !== SHORTCUT) attachThumb(thumb, f);
       }
       meta.textContent = [f.opened ? agoText(f.opened) : '', durS ? fmtTime(durS) : '', fmtBytes(f.size)].filter(Boolean).join(' · ');
       card.append(thumb, info);
@@ -2001,11 +2167,12 @@ function applyWorldRotation() {
 
 function saveFormat() {
   if (current && !String(current.id).startsWith('demo:')) {
-    LS.set('liquido.fmt.' + current.id, { projection: state.projection, stereo: state.stereo, swap: state.swap, zoom: state.zoom, height: state.height, view: state.view, fisheyeFov: state.fisheyeFov });
+    LS.set('liquido.fmt.' + current.id, { projection: state.projection, stereo: state.stereo, swap: state.swap, zoom: state.zoom, height: state.height, view: state.view, fisheyeFov: state.fisheyeFov, userFmt: !!state.userFmt });
   }
 }
 function setFormat(patch) {
   Object.assign(state, patch);
+  if (['projection', 'stereo', 'swap', 'view', 'fisheyeFov'].some((k) => k in patch)) state.userFmt = true;
   saveFormat();
   rebuildMedia();
   syncControls();
@@ -2486,10 +2653,17 @@ function drawFolderIcon(c, cx, cy, s) {
 }
 
 // VR-библиотека в стиле сайта на ПК: шапка (логотип, вкладки), заголовок папки, превью 16:9 с подписью снизу
-const LIB_TABS = [['root', 'Мой диск'], ['playlists', 'Плейлисты'], ['tags', 'Теги'], ['history', 'История']];
+const LIB_TABS = [['root', 'Мой диск'], ['playlists', 'Плейлисты'], ['tags', 'Теги'], ['history', 'История'], ['local', 'С устройства']];
 const LIB_COLS = 5, LIB_ROWS = 3, LIB_PER = LIB_COLS * LIB_ROWS;
 function drawCover(c, img, x, y, w, h) {
   const k = Math.max(w / img.naturalWidth, h / img.naturalHeight);
+  const iw = img.naturalWidth * k, ih = img.naturalHeight * k;
+  c.drawImage(img, x + (w - iw) / 2, y + (h - ih) / 2, iw, ih);
+}
+function drawContain(c, img, x, y, w, h) {   // кадр целиком (вертикальное видео) — поля по бокам
+  c.fillStyle = '#0b0907';
+  c.fillRect(x, y, w, h);
+  const k = Math.min(w / img.naturalWidth, h / img.naturalHeight);
   const iw = img.naturalWidth * k, ih = img.naturalHeight * k;
   c.drawImage(img, x + (w - iw) / 2, y + (h - ih) / 2, iw, ih);
 }
@@ -2550,7 +2724,7 @@ function drawLibrary(p) {
   const items = nav.items.filter((f) => kind(f) === FOLDER || isVideoFile(f) || isVirtual(f));
   const title = nav.virt ? (nav.virt.kind === 'tag' ? '# ' + nav.virt.name : nav.virt.name)
     : nav.stack.length ? nav.stack[nav.stack.length - 1].name
-      : ({ history: 'История', playlists: 'Плейлисты', tags: 'Теги', search: 'Поиск: ' + nav.query }[nav.source] || 'Мой диск');
+      : ({ history: 'История', playlists: 'Плейлисты', tags: 'Теги', local: 'С устройства', search: 'Поиск: ' + nav.query }[nav.source] || 'Мой диск');
   let hx = 64;
   if (nav.stack.length > 1 || nav.virt) {
     iconButton(p, 'up', 92, 186, 30, 'back', () => {
@@ -2564,8 +2738,14 @@ function drawLibrary(p) {
   c.font = `600 24px ${FONT}`;
   const cw = countTxt ? c.measureText(countTxt).width : 0;
   c.textAlign = 'left'; c.fillStyle = C.text; c.font = `700 44px ${DISPLAY}`;
-  c.fillText(ellipsize(c, title, W - hx - cw - 120), hx, 188);
-  if (countTxt) { c.textAlign = 'right'; c.fillStyle = C.muted; c.font = `600 24px ${FONT}`; c.fillText(countTxt, W - 64, 190); }
+  c.fillText(ellipsize(c, title, W - hx - (nav.source === 'root' && nav.stack.length <= 1 && !current && lastWatched() ? 760 : cw + 120)), hx, 188);
+  // «Продолжить» — как на сайте: последнее открытое видео с места остановки (в корне «Моего диска»)
+  const lw = nav.source === 'root' && nav.stack.length <= 1 && !current ? lastWatched() : null;
+  if (lw) {
+    c.font = `600 24px ${FONT}`;
+    const label = ellipsize(c, '▶ Продолжить: ' + lw.f.name.replace(/\.[a-z0-9]{2,4}$/i, '') + ' · ' + fmtTime(lw.pos), 640);
+    textButton(p, 'resume', W - 64 - 680, 150, 680, 72, label, () => { ui.sheet = null; ui.setVisible(true); openItem(lw.f); }, true);
+  } else if (countTxt) { c.textAlign = 'right'; c.fillStyle = C.muted; c.font = `600 24px ${FONT}`; c.fillText(countTxt, W - 64, 190); }
 
   // ── сетка превью 16:9 ──
   const GX = 28, GY = 18, PEEK = 16;
@@ -2575,7 +2755,8 @@ function drawLibrary(p) {
   const pageItems = items.slice(ui.libPage * LIB_PER, ui.libPage * LIB_PER + LIB_PER);
   if (!items.length) {
     c.textAlign = 'center'; c.fillStyle = C.muted; c.font = `600 32px ${FONT}`;
-    c.fillText(nav.loading ? 'Загрузка…' : (account ? 'Здесь нет видео' : 'Google Диск не подключён'), W / 2, 600);
+    c.fillText(nav.loading ? 'Загрузка…' : nav.source === 'local' ? 'Выйдите из VR и нажмите «Выбрать видео…» на странице'
+      : (account ? 'Здесь нет видео' : 'Google Диск не подключён'), W / 2, 600);
   }
   pageItems.forEach((f, i) => {
     const x = 64 + (i % LIB_COLS) * (tw + GX), y0 = 236 + Math.floor(i / LIB_COLS) * (rowH + GY), y = y0 + PEEK;
@@ -2612,7 +2793,7 @@ function drawLibrary(p) {
       }
     } else {
       const img = vrThumb(f);
-      if (img && img.ok) drawCover(c, img, x, y, tw, th);
+      if (img && img.ok) (thumbAspect(f) ? drawContain : drawCover)(c, img, x, y, tw, th);
       else drawIcon(c, 'play', x + tw / 2, y + th / 2, 56, 'rgba(244,236,225,0.2)');
       const g = c.createLinearGradient(0, y + th * 0.6, 0, y + th);
       g.addColorStop(0, 'rgba(15,13,11,0)'); g.addColorStop(1, 'rgba(15,13,11,0.5)');
@@ -2736,7 +2917,9 @@ function vrThumb(f) {
   img.crossOrigin = 'anonymous'; // превью с ПК рисуется в VR-панель — нужен CORS, иначе WebGL откажется
   img.ok = false;
   img.onload = () => { img.ok = true; ui?.redraw(); };
-  img.src = ownThumbUrl(f);
+  if (f.localFile) {   // видео с устройства: превью делается здесь же
+    (f.thumbUrl ? Promise.resolve(f.thumbUrl) : makeLocalThumb(f)).then((u) => { if (u) { f.thumbUrl = u; img.src = u; } });
+  } else img.src = ownThumbUrl(f);
   vrThumbs.set(f.id, img);
   return img;
 }
@@ -3010,6 +3193,7 @@ function renderFrame() {
 
 // ───────────────────────── воспроизведение ─────────────────────────
 async function playFile(f) {
+  if (f.localFile) return playLocalFile(f);
   const here = nav.items.filter(isVideoFile);
   if (here.some((x) => x.id === f.id)) playQueue = here;   // запомнили папку, из которой смотрим
   await ensureSW();
@@ -3025,7 +3209,7 @@ async function playFile(f) {
     if (meta.projection) fmt.projection = meta.projection;
     if (meta.stereo) fmt.stereo = meta.stereo;
   }
-  Object.assign(state, { projection: fmt.projection, stereo: fmt.stereo, swap: fmt.swap, zoom: fmt.zoom ?? prefs.zoom, height: fmt.height || 0, view: fmt.view || '3d', fisheyeFov: fmt.fisheyeFov || null });
+  Object.assign(state, { projection: fmt.projection, stereo: fmt.stereo, swap: fmt.swap, zoom: fmt.zoom ?? prefs.zoom, height: fmt.height || 0, view: fmt.view || '3d', fisheyeFov: fmt.fisheyeFov || null, userFmt: !!fmt.userFmt });
   showPlayer();
   $('#nowTitle').textContent = f.name;
   currentSrc = 'stream/' + encodeURIComponent(f.id) + '?size=' + (f.size || 0) + '&mime=' + encodeURIComponent(guessMime(f)) + (DIAG ? '&diag=1' : '');
@@ -3035,7 +3219,7 @@ async function playFile(f) {
 function startVideo(src, resumeAt) {
   initScene();
   // «Сделать превью» / «Обложка папки» — только для видео с Диска
-  $('#btnThumbVideo').hidden = $('#btnThumbFolder').hidden = $('#btnMoreNow').hidden = !current || String(current.id).startsWith('demo:');
+  $('#btnThumbVideo').hidden = $('#btnThumbFolder').hidden = $('#btnMoreNow').hidden = !current || /^(demo|local):/.test(String(current.id));
   renderNowTags();
   stageMsg('Загрузка потока…');
   video.volume = prefs.volume;
@@ -3063,13 +3247,21 @@ function captureFrame() {
   if (!vw || video.readyState < 2) throw new Error('Кадр ещё не загрузился — подождите секунду.');
   const out = document.createElement('canvas');
   out.width = W; out.height = H;
-  const g = out.getContext('2d');
+  let g = out.getContext('2d');
   g.imageSmoothingQuality = 'high';
   if (state.projection === 'flat' || !renderer) {
     // обычное видео: кадр целиком (для 3D — один глаз)
     let sx = 0, sy = 0, sw = vw, sh = vh;
     if (state.stereo === 'sbs') { sw = vw / 2; if (state.swap) sx = sw; } else if (state.stereo === 'tb') { sh = vh / 2; if (state.swap) sy = sh; }
-    coverDraw(g, video, sx, sy, sw, sh, W, H);
+    const r = sw / sh;
+    if (state.stereo === 'mono' && Math.abs(r - 16 / 9) > 0.1) {
+      // вертикальное / квадратное / 4:3 — превью в пропорциях самого видео (длинная сторона 640)
+      out.width = r >= 1 ? 640 : Math.round(640 * r);
+      out.height = r >= 1 ? Math.round(640 / r) : 640;
+      g = out.getContext('2d');
+      g.imageSmoothingQuality = 'high';
+      g.drawImage(video, sx, sy, sw, sh, 0, 0, out.width, out.height);
+    } else coverDraw(g, video, sx, sy, sw, sh, W, H);
   } else {
     // 180°/360°/fisheye: ровно то, что сейчас видно на экране (ракурс — мышью, приближение — колесом)
     renderer.render(scene, camera);
@@ -3138,6 +3330,7 @@ async function setThumbFromFrame(forFolder) {
   }
 }
 
+const f0IsLocal = (f) => String(f?.id || '').startsWith('local:');   // видео с устройства — не в «Продолжить»
 function savePosition() {
   if (!current || !isFinite(video.duration) || String(current.id).startsWith('demo:')) return;
   const t = video.currentTime;
@@ -3145,7 +3338,7 @@ function savePosition() {
     LS.set('liquido.pos.' + current.id, t);
     // для героя «Продолжить»: что смотрели последним (позиция — в liquido.pos.<id>)
     const { id, name, size, mimeType, thumbnailLink, videoMediaMetadata } = current;
-    LS.set('liquido.last', { f: { id, name, size, mimeType, thumbnailLink, videoMediaMetadata } });
+    if (!f0IsLocal(current)) LS.set('liquido.last', { f: { id, name, size, mimeType, thumbnailLink, videoMediaMetadata } });
   } else LS.del('liquido.pos.' + current.id);
   saveFormat();
 }
@@ -3497,6 +3690,7 @@ async function init() {
   $('#btnThumbVideo').addEventListener('click', () => setThumbFromFrame(false));
   $('#btnThumbFolder').addEventListener('click', () => setThumbFromFrame(true));
   $('#btnNewFolder').addEventListener('click', newFolderHere);
+  $('#btnPickLocal').addEventListener('click', pickLocalVideos);
   $('#btnNewPlaylist').addEventListener('click', newPlaylist);
   $('#btnMoreNow').addEventListener('click', (e) => { if (current) itemMenu(current, e.currentTarget); });
   $('#btnClearHist').addEventListener('click', clearHistory);

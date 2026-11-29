@@ -139,7 +139,7 @@ main { padding: 0 var(--pad) 64px; max-width: 1600px; margin: 0 auto; }
 .switch input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* ── сетка постеров ── */
-.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 28px 20px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 28px 20px; align-items: start; }
 .card { position: relative; display: flex; flex-direction: column; gap: 12px; text-align: left; padding: 0; border: 0; background: none; cursor: pointer; color: var(--text); min-width: 0; }
 .card .thumb {
   position: relative; aspect-ratio: 16 / 9; border-radius: var(--radius); overflow: hidden; border: 1px solid var(--line);
