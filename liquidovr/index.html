@@ -20,13 +20,19 @@
 <body>
   <header class="appbar">
     <a class="logo" href="./" aria-label="LiquidoVR — на главную">
-      <i class="logo-dot" aria-hidden="true"></i>
+      <svg class="logo-mark" viewBox="120 62 272 380" aria-hidden="true">
+        <path class="lm-drop" d="M256 70C256 70 128 214 128 306a128 128 0 0 0 256 0C384 214 256 70 256 70Z"/>
+        <rect class="lm-visor" x="158" y="266" width="196" height="88" rx="40"/>
+        <path class="lm-drop" d="M236 354q20-22 40 0"/>
+        <circle class="lm-lens" cx="209" cy="310" r="22"/><circle class="lm-lens" cx="303" cy="310" r="22"/>
+      </svg>
       <span>LiquidoVR</span>
     </a>
     <nav class="tabs" role="tablist" aria-label="Источник">
       <button data-src="root" class="active">Мой диск</button>
-      <button data-src="shared">Доступные мне</button>
-      <button data-src="recent">Недавние</button>
+      <button data-src="playlists">Плейлисты</button>
+      <button data-src="tags">Теги</button>
+      <button data-src="history">История</button>
     </nav>
     <div class="appbar-right">
       <form id="searchForm" class="search" role="search">
@@ -53,6 +59,16 @@
       <div class="subbar">
         <h2 id="folderTitle">Мой диск</h2>
         <div class="subbar-right">
+          <button id="btnUpload" class="btn small" hidden title="Загрузить видео с компьютера в эту папку Google Диска">
+            <svg viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg><span>Загрузить</span>
+          </button>
+          <button id="btnClearHist" class="btn ghost small" hidden>Очистить историю</button>
+          <button id="btnNewFolder" class="btn ghost small" hidden title="Создать папку на Google Диске в этой папке">
+            <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M12 11v5M9.5 13.5h5"/></svg><span>Новая папка</span>
+          </button>
+          <button id="btnNewPlaylist" class="btn small" hidden>
+            <svg viewBox="0 0 24 24"><path d="M4 6h11M4 11h11M4 16h7"/><path d="M18 13v6M15 16h6"/></svg><span>Новый плейлист</span>
+          </button>
           <nav id="crumbs" aria-label="Путь"></nav>
           <span id="listCount" class="count"></span>
           <label class="switch"><input type="checkbox" id="showAll"><span></span>Все файлы</label>
@@ -77,6 +93,16 @@
         <button id="btnBack" class="btn ghost small">← Библиотека</button>
         <div id="nowTitle"></div>
         <span id="nowFmt" class="eyebrow"></span>
+        <div id="nowTags" class="now-tags"></div>
+        <button id="btnMoreNow" class="btn ghost small" hidden title="Теги, плейлист, переименовать, переместить">
+          <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/></svg><span>Ещё</span>
+        </button>
+        <button id="btnThumbVideo" class="btn ghost small" hidden title="Сделать текущий кадр превью этого видео (поставьте паузу на нужном кадре)">
+          <svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="13" rx="2"/><circle cx="12" cy="12.5" r="3.2"/><path d="M8 6l1.5-2h5L16 6"/></svg><span>Сделать превью</span>
+        </button>
+        <button id="btnThumbFolder" class="btn ghost small" hidden title="Сделать текущий кадр обложкой папки, в которой лежит это видео">
+          <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg><span>Обложка папки</span>
+        </button>
         <button id="btnFull" class="btn ghost small" title="На весь экран (F, двойной клик)">
           <svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span>На весь экран</span>
         </button>

@@ -127,16 +127,34 @@ async function stream(req, url, prefix) {
     return fetch(upstream, { headers, cache: 'no-store', signal: req.signal });
   };
 
+  // диагностика (diag.js): только если плеер добавил &diag=1 — поведение потока не меняется
+  const diag = url.searchParams.get('diag') === '1';
+  const rid = diag ? Math.random().toString(36).slice(2, 7) : '';
+  const t0 = Date.now();
+
   let resp;
   try {
     resp = await doFetch(a.token);
     if (resp.status === 401) { // токен протух — берём новый у ПК и повторяем
+      if (diag) notify({ type: 'diag-sw', ev: 'token-401', rid });
       a = await refreshAuth(true);
       if (!a) return new Response('Not signed in', { status: 401 });
       resp = await doFetch(a.token);
     }
   } catch (err) {
+    if (diag) notify({ type: 'diag-sw', ev: 'fetch-error', rid, range, error: String(err), ms: Date.now() - t0 });
     return new Response('Network error: ' + err, { status: 502 });
+  }
+
+  if (diag) {
+    const gcr = resp.headers.get('Content-Range') || '';
+    const gStart = /bytes (\d+)-/.exec(gcr);
+    notify({
+      type: 'diag-sw', ev: 'resp', rid, range, start, end, status: resp.status, ms: Date.now() - t0,
+      googleContentRange: gcr, googleLength: resp.headers.get('Content-Length'),
+      // Google вернул не тот кусок, что просили, или весь файл на Range-запрос → байты разойдутся со смещением
+      mismatch: (resp.status === 206 && gStart && Number(gStart[1]) !== start) || (resp.status === 200 && !!range && start > 0),
+    });
   }
 
   if (!resp.ok) {
@@ -162,10 +180,34 @@ async function stream(req, url, prefix) {
       const cr = resp.headers.get('Content-Range');
       if (cr) h.set('Content-Range', cr);
     }
-    return new Response(resp.body, { status: 206, headers: h });
+    const exp = Number(h.get('Content-Length')) || 0;
+    return new Response(diag ? countBody(resp.body, rid, start, exp, t0) : resp.body, { status: 206, headers: h });
   }
 
   const len = resp.headers.get('Content-Length') || (size ? String(size) : null);
   if (len) h.set('Content-Length', len);
-  return new Response(resp.body, { status: 200, headers: h });
+  return new Response(diag ? countBody(resp.body, rid, start, Number(len) || 0, t0) : resp.body, { status: 200, headers: h });
+}
+
+// Диагностика: считает байты потока и сообщает, чем он закончился (полностью, обрыв, отмена плеером)
+function countBody(body, rid, start, expected, t0) {
+  const reader = body.getReader();
+  let bytes = 0, done = false;
+  const report = (ev, extra = {}) => {
+    if (done) return;
+    done = true;
+    const ms = Date.now() - t0;
+    notify({ type: 'diag-sw', ev, rid, start, bytes, expected, ms, mbps: ms ? Math.round((bytes * 8) / ms / 10) / 100 : 0, ...extra });
+  };
+  return new ReadableStream({
+    async pull(ctrl) {
+      try {
+        const r = await reader.read();
+        if (r.done) { report('end'); ctrl.close(); return; }
+        bytes += r.value.byteLength;
+        ctrl.enqueue(r.value);
+      } catch (e) { report('error', { error: String(e) }); ctrl.error(e); }
+    },
+    cancel(reason) { report('cancel', { reason: String(reason || '') }); return reader.cancel(reason); },
+  });
 }
