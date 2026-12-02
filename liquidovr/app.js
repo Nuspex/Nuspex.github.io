@@ -367,6 +367,12 @@ function flatShape(f) {
 }
 
 function fileFormat(f) {
+  if (f.ph) {   // Pornhub: VR — 180°/360° Side-by-Side, остальное — обычный экран
+    const saved = LS.get('liquido.fmt.' + f.id, null) || {};
+    const vr = f.ph.vr && f.ph.shape !== 'flat';
+    return { projection: vr ? (f.ph.shape === '360' ? '360' : '180') : 'flat', stereo: vr ? 'sbs' : 'mono', swap: false,
+      marked: true, guessed: false, view: '3d', zoom: prefs.zoom, height: 0, ...saved };
+  }
   let saved = LS.get('liquido.fmt.' + f.id, null);
   // раньше такие видео по ошибке открывались как VR и формат запомнился — если его не выбирали вручную, забываем
   if (saved && !saved.userFmt && saved.projection && saved.projection !== 'flat' && flatShape(f)) {
@@ -468,6 +474,51 @@ async function loadList(reset) {
     }
     return;
   }
+  if (nav.source === 'ph') {
+    try {
+      if (reset) { PH.page = 1; await phRefreshMeta(); phRenderProfile(); }
+      const files = await phItems(reset ? 1 : PH.page + 1);
+      if (!reset) PH.page++;
+      if (reset) { nav.items = []; $('#list').replaceChildren(); }
+      const have = new Set(nav.items.map((x) => x.id));
+      const fresh = files.filter((x) => !have.has(x.id));
+      nav.items.push(...fresh);
+      PH.more = PH_PAGED.has(PH.mode) && files.length > 0;
+      renderItems(fresh);
+      updateCount();
+      listStatus(nav.items.length ? '' : (PH.mode === 'account' || PH.mode === 'subs') && PH.account === false
+        ? 'Аккаунт Pornhub не подключён: положите cookies.txt в папку данных программы на ПК.'
+        : PH.mode === 'search' && !PH.q ? 'Введите запрос и нажмите «Найти».'
+          : PH.mode === 'stars' ? 'Актрис со звёздочкой пока нет: «⋯» на видео → «Актрисы и автор» → профиль → «☆ В избранные».'
+            : PH.mode === 'fromstars' ? 'Сначала отметьте звёздочкой актрис — здесь появятся их видео.' : 'Здесь пока пусто.');
+      $('#btnMore').hidden = !PH.more;
+    } catch (e) {
+      listStatus(e.message, true);
+    } finally {
+      nav.loading = false;
+      syncUploadBtn();
+      ui?.redraw();
+    }
+    return;
+  }
+  if (nav.source === 'recs' && !nav.stack.length) {
+    try {
+      const files = await loadRecs(reset === 'force');
+      nav.items = files;
+      $('#list').replaceChildren();
+      renderItems(files);
+      updateCount();
+      listStatus(files.length ? '' : recKind === 'vr' ? 'VR-видео на Диске не найдено.' : 'Плоских видео на Диске не найдено.');
+    } catch (e) {
+      listStatus(e.message, true);
+    } finally {
+      nav.loading = false;
+      $('#btnMore').hidden = true;
+      syncUploadBtn();
+      ui?.redraw();
+    }
+    return;
+  }
   if (nav.source === 'history' && !nav.stack.length) {
     try {
       const files = await loadHistory();
@@ -543,6 +594,252 @@ function agoText(ms) {
   if (s < 172800) return 'вчера';
   if (s < 7 * 86400) return Math.floor(s / 86400) + ' дн. назад';
   return new Date(ms).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' });
+}
+
+// ── Рекомендации: случайные видео со всего Диска с весами (недорого: один кэшируемый список на 6 ч) ──
+// Вес: новое (не открывали) 3 · не досмотрено 2.5 · открывали давно (>30 дн.) 1.5 · 7–30 дн. 0.8 · <7 дн. 0.3 · <1 дн. 0.1;
+// × до 2.5 за общие теги с недавно просмотренным, × 1.5 за ту же папку. Выбор — взвешенный случайный (ключ rand^(1/w)).
+const REC_TTL = 6 * 3600 * 1000, REC_N = 30;
+let recKind = LS.get('liquido.recKind', 'vr');
+async function recPool(force) {
+  const cached = LS.get('liquido.recPool', null);
+  if (!force && cached && Date.now() - cached.t < REC_TTL && Array.isArray(cached.files)) return cached.files;
+  // скрытые папки («Материалы») — их видео не рекомендуем
+  const hid = await api('/files', { q: `mimeType='${FOLDER}' and trashed=false and (${HIDDEN_FOLDERS.map((n) => `name='${esc(n)}'`).join(' or ')})`,
+    fields: 'files(id)', pageSize: 100, supportsAllDrives: true, includeItemsFromAllDrives: true }).catch(() => ({ files: [] }));
+  const hidden = new Set((hid.files || []).map((f) => f.id));
+  const files = [];
+  let token = null;
+  do {
+    const r = await api('/files', {
+      q: "mimeType contains 'video/' and trashed=false", pageSize: 1000, pageToken: token,
+      fields: 'nextPageToken,files(id,name,mimeType,size,videoMediaMetadata(width,height,durationMillis),parents)',
+      supportsAllDrives: true, includeItemsFromAllDrives: true,
+    });
+    for (const f of r.files || []) if (!(f.parents || []).some((x) => hidden.has(x))) files.push(f);
+    token = r.nextPageToken || null;
+  } while (token && files.length < 5000);
+  try { LS.set('liquido.recPool', { t: Date.now(), files }); } catch { /* мало места — без кэша */ }
+  return files;
+}
+function recWeight(f, hist, tagHot, folderHot) {
+  const h = hist.get(f.id);
+  const dur = (Number(f.videoMediaMetadata?.durationMillis) || 0) / 1000;
+  const pos = Number(LS.get('liquido.pos.' + f.id, 0)) || 0;
+  let w;
+  if (pos > 10 && (!dur || pos < dur - 15)) w = 2.5;           // начали и не досмотрели
+  else if (!h) w = 3;                                             // ещё не открывали
+  else {
+    const days = (Date.now() - (h.opened || 0)) / 86400000;
+    w = days > 30 ? 1.5 : days > 7 ? 0.8 : days > 1 ? 0.3 : 0.1;
+  }
+  const hot = tagsOf(f.id).filter((t) => tagHot.has(t.toLowerCase())).length;
+  if (hot) w *= 1 + 0.5 * Math.min(3, hot);
+  if ((f.parents || []).some((x) => folderHot.has(x))) w *= 1.5;
+  return w;
+}
+async function loadRecs(force) {
+  const [pool, histItems] = await Promise.all([recPool(force), loadHistory().catch(() => [])]);
+  await loadLibrary().catch(() => {});
+  const hist = new Map(histItems.map((h) => [h.id, h]));
+  const recent = histItems.slice(0, 30);
+  const tagHot = new Set(recent.flatMap((h) => tagsOf(h.id).map((t) => t.toLowerCase())));
+  const byId = new Map(pool.map((f) => [f.id, f]));
+  const folderHot = new Set(recent.slice(0, 20).flatMap((h) => byId.get(h.id)?.parents || []));
+  const wantVr = recKind === 'vr';
+  return pool
+    .filter((f) => (fileFormat(f).projection !== 'flat') === wantVr)
+    .map((f) => [f, Math.pow(Math.random(), 1 / recWeight(f, hist, tagHot, folderHot))])
+    .sort((a, b) => b[1] - a[1]).slice(0, REC_N).map((x) => x[0]);
+}
+function setRecKind(k) {
+  recKind = k;
+  LS.set('liquido.recKind', k);
+  if (nav.source === 'recs') loadList(true);
+}
+
+// ── Pornhub: всё через программу на ПК (ph.py). Каталог — официальный Webmaster API, поток и загрузки — yt-dlp. ──
+const phApi = (f) => 'api/' + ((f && f.id && f.id.split(':')[0]) || PH.site) + '/';
+const phName = () => (PH.site === 'ep' ? 'ePorner' : 'Pornhub');
+const PH_EP_MODES = ['foryou', 'account', 'popular', 'new', 'search', 'fav', 'history'];
+function phSetSite(x) { PH.site = x; LS.set('liquido.phSite', x); PH.account = null; PH.fav = new Set(); if (x === 'ep' && !PH_EP_MODES.includes(PH.mode)) PH.mode = 'foryou'; const i = $('#phQ'); if (i) i.placeholder = 'Поиск на ' + phName(); if (nav.source !== 'ph') openSource('ph'); else loadList(true); }
+const PH = { site: LS.get('liquido.phSite', 'ph'), mode: LS.get('liquido.phMode', 'foryou'), kind: LS.get('liquido.phKind', 'all'), q: '', page: 1, more: false, fav: new Set(), account: null };
+const PH_PAGED = new Set(['account', 'subs', 'popular', 'new', 'search', 'profile']);
+PH.sort = 'new';
+PH.profile = null;      // { kind, slug, name }
+const perfFile = (p) => ({ id: 'php:' + p.kind + ':' + p.slug, name: p.name, mimeType: 'liquido/performer', perf: p });
+const fmtBig = (n) => n >= 1e9 ? (n / 1e9).toFixed(1) + ' млрд' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' млн' : n >= 1e3 ? Math.round(n / 1e3) + ' тыс.' : String(n);
+function phOpenProfile(p) {
+  if (current && !$('#viewPlayer')?.hidden) { try { video.pause(); } catch { /* ignore */ } showBrowser(); }
+  PH.profile = { kind: p.kind, slug: p.slug, name: p.name };
+  PH.sort = 'new';
+  phSetMode('profile');
+}
+async function phRenderProfile() {
+  const box = $('#phProf');
+  if (!box) return;
+  box.hidden = !(nav.source === 'ph' && PH.mode === 'profile' && PH.profile);
+  if (box.hidden) return;
+  const p = PH.profile;
+  box.replaceChildren();
+  const av = document.createElement('img');
+  av.className = 'phprof-av';
+  av.alt = '';
+  const info = document.createElement('div');
+  info.className = 'phprof-info';
+  const name = document.createElement('h3');
+  name.textContent = p.name;
+  const stats = document.createElement('div');
+  stats.className = 'phprof-stats';
+  stats.textContent = 'Загрузка…';
+  info.append(name, stats);
+  const star = document.createElement('button');
+  star.className = 'btn small';
+  star.textContent = '☆ В избранные';
+  const sorts = document.createElement('span');
+  sorts.className = 'recbar';
+  for (const [k, label] of [['new', 'Новые'], ['popular', 'Популярные'], ['rating', 'Рейтинг'], ['long', 'Длинные']]) {
+    const b = document.createElement('button');
+    b.className = 'btn ghost small' + (PH.sort === k ? ' active' : '');
+    b.textContent = label;
+    b.onclick = () => { PH.sort = k; loadList(true); };
+    sorts.append(b);
+  }
+  box.append(av, info, star, sorts);
+  try {
+    const r = await serverJSON(phApi() + 'profile?pkind=' + p.kind + '&slug=' + encodeURIComponent(p.slug));
+    if (r.avatar) av.src = r.avatar; else av.remove();
+    name.textContent = r.name || p.name;
+    stats.textContent = [r.rank && r.rank !== 'N/A' ? 'Ранг ' + r.rank : '', r.views ? fmtBig(r.views) + ' просмотров' : '',
+      r.subscribers ? fmtBig(r.subscribers) + ' подписчиков' : ''].filter(Boolean).join(' · ') ||
+      ({ model: 'Модель', channels: 'Канал' }[p.kind] || 'Актриса');
+    const paint = (on) => { star.textContent = on ? '★ В избранных' : '☆ В избранные'; star.classList.toggle('primary', on); };
+    paint(r.starred);
+    star.onclick = async () => {
+      const t = await serverJSON(phApi() + 'star?pkind=' + p.kind + '&slug=' + encodeURIComponent(p.slug) + '&name=' + encodeURIComponent(r.name || p.name));
+      paint(t.starred);
+      flash(t.starred ? '★ ' + (r.name || p.name) + ' — в избранных актрисах' : 'Убрана из избранных');
+    };
+  } catch (e) { stats.textContent = e.message; }
+}
+async function phPeopleMenu(f, anchor) {
+  let list = [];
+  try { list = (await serverJSON(phApi(f) + 'performers?id=' + encodeURIComponent(f.ph.id))).items || []; } catch (e) { flash(e.message, true); return; }
+  if (!list.length) { flash('У этого видео не указаны актрисы'); return; }
+  const what = { model: 'модель', channels: 'канал' };
+  org.showMenu(anchor, list.map((p) => ({ label: p.name + ' · ' + (what[p.kind] || 'актриса'), icon: ICONS.tag, run: () => phOpenProfile(p) })), 'Актрисы и автор');
+}
+function phFile(it) {
+  return { id: PH.site + ':' + it.id, name: it.title, mimeType: 'video/ph', ph: it,
+    videoMediaMetadata: { durationMillis: String((it.duration || 0) * 1000) } };
+}
+const phSlim = (f) => JSON.stringify({ id: f.ph.id, title: f.ph.title, duration: f.ph.duration, thumb: f.ph.thumb,
+  vr: f.ph.vr, shape: f.ph.shape, tags: f.ph.tags || [], cats: f.ph.cats || [], stars: f.ph.stars || [] });
+async function phItems(page) {
+  const k = PH.kind, q = encodeURIComponent;
+  const paths = {
+    foryou: 'foryou?kind=' + k + (PH.fresh ? '&fresh=1' : ''),
+    account: 'recommended?page=' + page + '&kind=' + k,
+    subs: 'subscriptions?page=' + page + '&kind=' + k,
+    popular: 'search?order=mostviewed&period=weekly&page=' + page + '&kind=' + k,
+    new: 'search?order=newest&page=' + page + '&kind=' + k,
+    search: 'search?q=' + q(PH.q) + '&page=' + page + '&kind=' + k,
+    fav: 'favs', history: 'history', stars: 'stars',
+    fromstars: 'fromstars?kind=' + k + (PH.fresh ? '&fresh=1' : ''),
+    profile: PH.profile ? 'profile/videos?pkind=' + PH.profile.kind + '&slug=' + q(PH.profile.slug) + '&sort=' + PH.sort + '&page=' + page + '&kind=' + k : '',
+  };
+  if (PH.mode === 'profile' && !PH.profile) return [];
+  PH.fresh = false;
+  if (PH.mode === 'search' && !PH.q.trim()) return [];
+  const r = await serverJSON(phApi() + (PH.site === 'ep' ? paths[PH.mode].replace('order=mostviewed&period=weekly', 'order=popular').replace('order=newest', 'order=new') : paths[PH.mode]));
+  let items = (r.items || []);
+  if (PH.mode === 'fav' || PH.mode === 'history') items = items.filter((x) => k === 'all' || !!x.vr === (k === 'vr'));
+  if (PH.mode === 'stars') return items.map(perfFile);
+  return items.map(phFile);
+}
+async function phRefreshMeta() {
+  try { PH.fav = new Set((await serverJSON(phApi() + 'favs')).items.map((x) => PH.site + ':' + x.id)); } catch { /* ignore */ }
+  if (PH.account === null) { try { const a = await serverJSON(phApi() + 'account'); PH.account = !!(a.connected && a.ok); } catch { /* ignore */ } }
+}
+function phSetMode(m) { PH.mode = m; LS.set('liquido.phMode', m); if (nav.source !== 'ph') openSource('ph'); else loadList(true); }
+function phSetKind(k) { PH.kind = k; LS.set('liquido.phKind', k); if (nav.source === 'ph') loadList(true); }
+async function phToggleFav(f) {
+  try {
+    const r = await serverJSON(phApi(f) + 'fav?f=' + encodeURIComponent(phSlim(f)));
+    PH.fav = new Set(r.ids.map((x) => PH.site + ':' + x));
+    flash(r.fav ? '★ В избранном' : 'Убрано из избранного');
+    if (nav.source === 'ph' && PH.mode === 'fav') loadList(true);
+  } catch (e) { flash(e.message, true); }
+}
+async function phDownload(f, dest) {
+  let folder = 'root';
+  if (dest === 'drive') {
+    const t = await org.pickFolder({ title: 'Куда сохранить на Google Диске', listFolders: listDriveFolders,
+      createFolder: createDriveFolder, ok: 'Сохранить сюда' }).catch(() => null);
+    if (!t) return;
+    folder = t.id || 'root';
+  }
+  try {
+    await serverJSON(phApi(f) + 'download?id=' + encodeURIComponent(f.ph.id) + '&dest=' + dest + '&folder=' + encodeURIComponent(folder));
+    flash(dest === 'drive' ? '⬇ Качаю на ПК и загружаю в Google Диск' : '⬇ Качаю на ПК: папка «Видео\\LiquidoVR»');
+    phShowJobs();
+  } catch (e) { flash(e.message, true); }
+}
+let phJobsTimer = null;
+function phShowJobs() {
+  const box = $('#phJobs');
+  box.hidden = false;
+  const tick = async () => {
+    if (box.hidden) { clearInterval(phJobsTimer); phJobsTimer = null; return; }
+    let r;
+    try { r = await serverJSON(phApi() + 'jobs'); } catch (e) { $('#phJobsList').textContent = e.message; return; }
+    $('#phJobsDir').textContent = r.dir || '';
+    const st = { queued: 'В очереди', downloading: 'Скачивается', uploading: 'Загружается в Диск', done: 'Готово', error: 'Ошибка', cancelled: 'Отменено' };
+    const list = $('#phJobsList');
+    list.replaceChildren();
+    if (!r.items.length) list.textContent = 'Загрузок пока нет: «⋯» на видео → «Скачать…».';
+    for (const j of r.items) {
+      const row = document.createElement('div');
+      row.className = 'phjob';
+      const t = document.createElement('div');
+      t.className = 'phjob-t';
+      t.textContent = j.title;
+      const m = document.createElement('div');
+      m.className = 'phjob-m';
+      m.textContent = [j.dest === 'drive' ? 'В Google Диск' : 'На ПК', st[j.status] || j.status, j.error, j.speed, j.eta].filter((x) => x && x !== 'NA').join(' · ');
+      const bar = document.createElement('i');
+      bar.className = 'phjob-bar';
+      bar.style.setProperty('--p', Math.round((j.progress || 0) * 100) + '%');
+      row.append(t, m, bar);
+      if (['queued', 'downloading', 'uploading'].includes(j.status)) {
+        const c = document.createElement('button');
+        c.className = 'btn ghost small';
+        c.textContent = 'Отменить';
+        c.onclick = () => serverJSON(phApi() + 'cancel?id=' + j.id).catch(() => {});
+        row.append(c);
+      }
+      list.append(row);
+    }
+  };
+  tick();
+  if (!phJobsTimer) phJobsTimer = setInterval(tick, 1000);
+}
+async function playPh(f) {
+  stageMsg('Получаю видео с ' + (f.id.startsWith('ep:') ? 'ePorner' : 'Pornhub') + '…');
+  ui?.toastMsg('Открываю видео…');
+  const r = await serverJSON(phApi(f) + 'stream?id=' + encodeURIComponent(f.ph.id));
+  if (!r.mp4) throw new Error('Для этого видео нет MP4-потока — скачайте его («⋯» → «Скачать на ПК»).');
+  serverJSON(phApi(f) + 'history/add?f=' + encodeURIComponent(phSlim(f))).catch(() => {});
+  const here = nav.items.filter((x) => x.ph);
+  if (here.some((x) => x.id === f.id)) playQueue = here;
+  current = f;
+  const fmt = fileFormat(f);
+  Object.assign(state, { projection: fmt.projection, stereo: fmt.stereo, swap: false, zoom: fmt.zoom ?? prefs.zoom, height: fmt.height || 0, view: fmt.view || '3d', fisheyeFov: null, userFmt: !!fmt.userFmt });
+  showPlayer();
+  $('#nowTitle').textContent = f.name;
+  video.crossOrigin = 'anonymous';   // поток с ПК: картинка нужна WebGL (VR)
+  currentSrc = PC_BASE + r.play.replace(/^\//, '');
+  startVideo(currentSrc, LS.get('liquido.pos.' + f.id, 0));
 }
 
 // ── Библиотека на ПК: плейлисты и свои теги (общие для ПК и шлема) ──
@@ -931,6 +1228,14 @@ function thumbAspect(f) {
 function itemMenu(f, anchor) {
   const I = ICONS;
   const items = [];
+  if (f.ph) {
+    items.push({ label: PH.fav.has(f.id) ? 'Убрать из избранного' : '★ В избранное', icon: I.tag, run: () => phToggleFav(f) }, null,
+      f.id.startsWith('ph:') && { label: 'Актрисы и автор…', icon: I.tag, run: () => phPeopleMenu(f, anchor) },
+      { label: 'Скачать на ПК', icon: I.move, run: () => phDownload(f, 'pc') },
+      { label: 'Скачать в Google Диск…', icon: I.move, run: () => phDownload(f, 'drive') },
+      { label: 'Загрузки', icon: I.playlist, run: () => phShowJobs() });
+    return org.showMenu(anchor, items.filter((x) => x !== false), f.name);
+  }
   if (isVirtual(f)) {
     if (f.mimeType === VIRT_PL) {
       items.push({ label: 'Переименовать плейлист', icon: I.rename, run: () => renamePlaylist(f.plId, f.name) }, null,
@@ -1005,6 +1310,14 @@ function decorateCard(card, f) {
   more.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') open(e); });
   card.querySelector('.thumb')?.append(more);
   card.addEventListener('contextmenu', (e) => { e.preventDefault(); itemMenu(f, { x: e.clientX, y: e.clientY }); });
+  if (f.ph) {   // звезда избранного прямо на карточке
+    const star = document.createElement('span');
+    star.className = 'phstar' + (PH.fav.has(f.id) ? ' on' : '');
+    star.textContent = PH.fav.has(f.id) ? '★' : '☆';
+    star.onclick = (e) => { e.stopPropagation(); phToggleFav(f).then(() => { star.textContent = PH.fav.has(f.id) ? '★' : '☆'; star.classList.toggle('on', PH.fav.has(f.id)); }); };
+    card.querySelector('.thumb')?.append(star);
+    return;
+  }
   if (kindOf(f).startsWith('video/')) renderCardTags(card, targetOf(f).id);
 }
 function renderCardTags(card, id) {
@@ -1039,6 +1352,20 @@ function uploadTarget() {
   return null;
 }
 function syncUploadBtn() {
+  const pb = $('#phBar');
+  if (pb) {
+    pb.hidden = nav.source !== 'ph';
+    $$('#phBar [data-phmode]').forEach((b) => { b.classList.toggle('active', b.dataset.phmode === PH.mode); b.hidden = PH.site === 'ep' && !PH_EP_MODES.includes(b.dataset.phmode); });
+    $$('#phBar [data-phsite]').forEach((b) => b.classList.toggle('active', b.dataset.phsite === PH.site));
+    const pp = $('#phProf');
+    if (pp && !(nav.source === 'ph' && PH.mode === 'profile')) pp.hidden = true;
+    $$('#phBar [data-phkind]').forEach((b) => b.classList.toggle('active', b.dataset.phkind === PH.kind));
+  }
+  const rb = $('#recBar');
+  if (rb) {
+    rb.hidden = nav.source !== 'recs' || !!nav.stack.length;
+    $$('#recBar [data-rec]').forEach((b) => b.classList.toggle('active', b.dataset.rec === recKind));
+  }
   const ch = $('#btnClearHist');
   if (ch) ch.hidden = !(nav.source === 'history' && !nav.stack.length && nav.items.length);
   const nf = $('#btnNewFolder');
@@ -1075,7 +1402,7 @@ function renderCrumbs() {
   syncUploadBtn();
   const c = $('#crumbs');
   c.replaceChildren();
-  const label = { history: 'История', playlists: 'Плейлисты', tags: 'Теги', local: 'С устройства', search: 'Поиск: ' + nav.query }[nav.source];
+  const label = { ph: phName(), recs: 'Рекомендации', history: 'История', playlists: 'Плейлисты', tags: 'Теги', local: 'С устройства', search: 'Поиск: ' + nav.query }[nav.source];
   $('#folderTitle').textContent = nav.virt ? (nav.virt.kind === 'tag' ? '# ' + nav.virt.name : nav.virt.name)
     : nav.stack.length ? nav.stack[nav.stack.length - 1].name : (label || 'Мой диск');
   updateCount();
@@ -1128,6 +1455,7 @@ async function loadCustomThumbs() {
   } catch { /* старая программа на ПК — без своих превью */ }
 }
 function ownThumbUrl(f) {
+  if (f.ph) return f.ph.thumb;
   if (customThumbs[f.id]) return customThumbUrl(f.id);
   const na = thumbAspect(f);
   const key = (na ? 'liquido.thumbN.' : 'liquido.thumb.') + f.id;
@@ -1309,7 +1637,24 @@ function renderItems(files) {
     meta.className = 'meta';
     info.append(name, meta);
 
-    if (isVirtual(f)) {
+    if (f.perf) {
+      card.className = 'card folder perf';
+      const thumb = document.createElement('div');
+      thumb.className = 'thumb';
+      thumb.innerHTML = ICONS.tag;
+      if (f.perf.avatar) {
+        const img = new Image();
+        img.alt = '';
+        img.referrerPolicy = 'no-referrer';
+        img.onload = () => { thumb.replaceChildren(img); requestAnimationFrame(() => img.classList.add('loaded')); };
+        img.src = f.perf.avatar;
+      }
+      meta.textContent = { model: 'Модель', channels: 'Канал' }[f.perf.kind] || 'Актриса';
+      card.append(thumb, info);
+      card.onclick = () => phOpenProfile(f.perf);
+      $('#list').append(card);
+      continue;
+    } else if (isVirtual(f)) {
       renderVirtualCard(card, f, info, meta);
     } else if (isFolder) {
       card.className = 'card folder';
@@ -2206,7 +2551,8 @@ function seekBy(d) {
 }
 function togglePlay() {
   pbToken++;                       // пользователь сам нажал — отменяем ожидание предзагрузки
-  if (video.paused) video.play().catch((e) => stageMsg('Не удалось запустить: ' + e.message));
+  // AbortError — запуск перебит паузой предзагрузки: это не ошибка, видео стартует само после буфера
+  if (video.paused) video.play().catch((e) => { if (e.name !== 'AbortError') stageMsg('Не удалось запустить: ' + e.message); });
   else video.pause();
 }
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
@@ -2656,7 +3002,7 @@ function drawFolderIcon(c, cx, cy, s) {
 }
 
 // VR-библиотека в стиле сайта на ПК: шапка (логотип, вкладки), заголовок папки, превью 16:9 с подписью снизу
-const LIB_TABS = [['root', 'Мой диск'], ['playlists', 'Плейлисты'], ['tags', 'Теги'], ['history', 'История'], ['local', 'С устройства']];
+const LIB_TABS = [['root', 'Мой диск'], ['recs', 'Рекомендации'], ['ph', 'Pornhub'], ['playlists', 'Плейлисты'], ['tags', 'Теги'], ['history', 'История'], ['local', 'С устройства']];
 const LIB_COLS = 5, LIB_ROWS = 3, LIB_PER = LIB_COLS * LIB_ROWS;
 function drawCover(c, img, x, y, w, h) {
   const k = Math.max(w / img.naturalWidth, h / img.naturalHeight);
@@ -2727,7 +3073,7 @@ function drawLibrary(p) {
   const items = nav.items.filter((f) => kind(f) === FOLDER || isVideoFile(f) || isVirtual(f));
   const title = nav.virt ? (nav.virt.kind === 'tag' ? '# ' + nav.virt.name : nav.virt.name)
     : nav.stack.length ? nav.stack[nav.stack.length - 1].name
-      : ({ history: 'История', playlists: 'Плейлисты', tags: 'Теги', local: 'С устройства', search: 'Поиск: ' + nav.query }[nav.source] || 'Мой диск');
+      : ({ ph: phName(), recs: 'Рекомендации', history: 'История', playlists: 'Плейлисты', tags: 'Теги', local: 'С устройства', search: 'Поиск: ' + nav.query }[nav.source] || 'Мой диск');
   let hx = 64;
   if (nav.stack.length > 1 || nav.virt) {
     iconButton(p, 'up', 92, 186, 30, 'back', () => {
@@ -2750,6 +3096,12 @@ function drawLibrary(p) {
     textButton(p, 'resume', W - 64 - 680, 150, 680, 72, label, () => { ui.sheet = null; ui.setVisible(true); openItem(lw.f); }, true);
   } else if (countTxt) { c.textAlign = 'right'; c.fillStyle = C.muted; c.font = `600 24px ${FONT}`; c.fillText(countTxt, W - 64, 190); }
 
+  if (nav.source === 'recs' && !nav.stack.length) {
+    const bx = W - 64 - 3 * 220 - 2 * 16;
+    textButton(p, 'rec:vr', bx, 150, 220, 72, 'VR-видео', () => { ui.libPage = 0; setRecKind('vr'); }, recKind === 'vr');
+    textButton(p, 'rec:flat', bx + 236, 150, 220, 72, 'Плоские', () => { ui.libPage = 0; setRecKind('flat'); }, recKind === 'flat');
+    textButton(p, 'rec:new', bx + 472, 150, 220, 72, '↻ Другие', () => { ui.libPage = 0; loadList(true); });
+  }
   // ── сетка превью 16:9 ──
   const GX = 28, GY = 18, PEEK = 16;
   const tw = (W - 128 - GX * (LIB_COLS - 1)) / LIB_COLS, th = tw * 9 / 16, rowH = PEEK + th + 74;
@@ -3197,6 +3549,8 @@ function renderFrame() {
 // ───────────────────────── воспроизведение ─────────────────────────
 async function playFile(f) {
   if (f.localFile) return playLocalFile(f);
+  if (f.ph) return playPh(f);
+  video.removeAttribute('crossorigin');
   const here = nav.items.filter(isVideoFile);
   if (here.some((x) => x.id === f.id)) playQueue = here;   // запомнили папку, из которой смотрим
   await ensureSW();
@@ -3413,7 +3767,10 @@ async function prebufferThenPlay(targetSec, maxWaitMs) {
   }
   if (my !== pbToken) return;                         // пользователь нажал паузу/пуск сам
   pbActive = false;
-  video.play().catch(() => stageMsg('Нажмите ▶ для запуска'));
+  video.play().catch((e) => {
+    if (e.name === 'AbortError') { if (my === pbToken) setTimeout(() => { if (my === pbToken && video.paused) video.play().catch(() => {}); }, 300); return; }
+    stageMsg('Нажмите ▶ для запуска');
+  });
 }
 for (const ev of ['playing', 'canplay', 'pause', 'emptied', 'ended']) video.addEventListener(ev, bufferingOff);
 video.addEventListener('play', syncControls);
@@ -3569,6 +3926,17 @@ function bindUI() {
     $('#btnInstall').hidden = true;
   };
   $$('.tabs button').forEach((b) => { b.onclick = () => openSource(b.dataset.src); });
+  $$('#recBar [data-rec]').forEach((b) => { b.onclick = () => setRecKind(b.dataset.rec); });
+  $$('#phBar [data-phmode]').forEach((b) => { b.onclick = () => phSetMode(b.dataset.phmode); });
+  $$('#phBar [data-phsite]').forEach((b) => { b.onclick = () => phSetSite(b.dataset.phsite); });
+  if ($('#phQ')) $('#phQ').placeholder = 'Поиск на ' + phName();
+  $$('#phBar [data-phkind]').forEach((b) => { b.onclick = () => phSetKind(b.dataset.phkind); });
+  $('#phSearch').onsubmit = (e) => { e.preventDefault(); PH.q = $('#phQ').value.trim(); phSetMode('search'); };
+  $('#btnPhFresh').onclick = () => { PH.fresh = true; phSetMode(PH.mode === 'fromstars' ? 'fromstars' : 'foryou'); };
+  $('#btnPhJobs').onclick = () => phShowJobs();
+  $('#phJobsClose').onclick = () => { $('#phJobs').hidden = true; };
+  $('#btnRecNew').onclick = () => loadList(true);
+  $('#btnRecRescan').onclick = () => loadList('force');
   $('#linkForm').onsubmit = (e) => { e.preventDefault(); openLink($('#linkInput').value); };
   $('#searchForm').onsubmit = (e) => {
     e.preventDefault();

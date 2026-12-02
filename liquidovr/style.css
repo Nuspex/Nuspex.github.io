@@ -420,3 +420,39 @@ dialog.org .bad { color: var(--danger); }
 }
 #flash.warn { border-left-color: var(--danger); }
 #flash[hidden] { display: none; }
+
+/* рекомендации: переключатель VR / плоские */
+.recbar { display: inline-flex; gap: 8px; align-items: center; }
+.recbar[hidden] { display: none; }
+.recbar button.active { background: var(--accent); color: #1a1208; border-color: var(--accent); }
+
+/* Pornhub */
+.phbar { flex-wrap: wrap; }
+.phbar .sep { width: 12px; }
+.phsearch input { height: 44px; border-radius: 12px; border: 1px solid var(--line, #3a3026); background: #1a1714; color: inherit; padding: 0 14px; width: 220px; font: inherit; }
+.phstar { position: absolute; top: 8px; left: 8px; z-index: 3; width: 36px; height: 36px; display: grid; place-items: center; border-radius: 50%;
+  background: rgba(15,13,11,.7); color: #f4ece1; font-size: 20px; cursor: pointer; transition: transform .15s, background .15s; }
+.phstar:hover { transform: scale(1.12); background: rgba(15,13,11,.9); }
+.phstar.on { color: var(--accent, #ffb547); }
+.phjobs { position: fixed; right: 24px; bottom: 24px; width: min(520px, 92vw); max-height: 60vh; overflow: auto; z-index: 50;
+  background: #1a1714; border: 1px solid #3a3026; border-radius: 16px; padding: 16px; box-shadow: 0 20px 60px rgba(0,0,0,.5); }
+.phjobs[hidden] { display: none; }
+.phjobs-head { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+.phjobs-head .muted { flex: 1; font-size: 12px; opacity: .6; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phjob { padding: 10px 0; border-top: 1px solid #2b241d; display: grid; gap: 4px; }
+.phjob-t { font-weight: 600; }
+.phjob-m { font-size: 13px; opacity: .7; }
+.phjob-bar { height: 6px; border-radius: 3px; background: linear-gradient(90deg, var(--accent, #ffb547) var(--p), #3a3026 var(--p)); }
+
+/* профиль актрисы */
+.phprof { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; margin: 4px 0 18px; padding: 16px 18px;
+  border: 1px solid #3a3026; border-radius: 18px; background: #1a1714; }
+.phprof[hidden] { display: none; }
+.phprof-av { width: 84px; height: 84px; border-radius: 50%; object-fit: cover; }
+.phprof-info { flex: 1; min-width: 200px; }
+.phprof-info h3 { margin: 0 0 4px; font-family: var(--display, serif); font-size: 26px; }
+.phprof-stats { opacity: .7; font-size: 14px; }
+.phprof .btn.primary { background: var(--accent, #ffb547); color: #1a1208; }
+.card.perf .thumb { aspect-ratio: 1 / 1; border-radius: 50%; overflow: hidden; display: grid; place-items: center; }
+.card.perf .thumb img { width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity .3s; }
+.card.perf .thumb img.loaded { opacity: 1; }

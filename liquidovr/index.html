@@ -30,9 +30,11 @@
     </a>
     <nav class="tabs" role="tablist" aria-label="Источник">
       <button data-src="root" class="active">Мой диск</button>
+      <button data-src="recs" title="Случайные видео со всего Диска: чаще новые и недосмотренные">Рекомендации</button>
       <button data-src="playlists">Плейлисты</button>
       <button data-src="tags">Теги</button>
       <button data-src="history">История</button>
+      <button data-src="ph" title="Каталог Pornhub: свои рекомендации, лента аккаунта, поиск, VR и 2D">Pornhub</button>
       <button data-src="local" title="Видео из памяти этого устройства (Quest, ПК) — без интернета">С устройства</button>
     </nav>
     <div class="appbar-right">
@@ -51,6 +53,10 @@
 
   <div id="banner" class="banner" hidden><span id="bannerText"></span><button id="bannerBtn" class="btn small" hidden></button></div>
 
+  <div id="phJobs" class="phjobs" hidden>
+    <div class="phjobs-head"><b>Загрузки</b><span id="phJobsDir" class="muted"></span><button id="phJobsClose" class="btn ghost small">Закрыть</button></div>
+    <div id="phJobsList"></div>
+  </div>
   <main>
     <!-- Библиотека -->
     <section id="viewBrowser">
@@ -63,6 +69,33 @@
           <button id="btnUpload" class="btn small" hidden title="Загрузить видео с компьютера в эту папку Google Диска">
             <svg viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg><span>Загрузить</span>
           </button>
+          <span id="phBar" class="recbar phbar" hidden>
+            <button data-phsite="ph" class="btn ghost small">Pornhub</button>
+            <button data-phsite="ep" class="btn ghost small">ePorner</button>
+            <span class="sep"></span>
+            <button data-phmode="foryou" class="btn ghost small">Для вас</button>
+            <button data-phmode="fromstars" class="btn ghost small" title="Новые и популярные видео актрис со звёздочкой">От актрис</button>
+            <button data-phmode="stars" class="btn ghost small">★ Актрисы</button>
+            <button data-phmode="account" class="btn ghost small" title="Лента «Рекомендованное» вашего аккаунта">Мой аккаунт</button>
+            <button data-phmode="subs" class="btn ghost small" title="Новые видео от тех, на кого вы подписаны">Подписки</button>
+            <button data-phmode="popular" class="btn ghost small">Популярное</button>
+            <button data-phmode="new" class="btn ghost small">Новое</button>
+            <button data-phmode="fav" class="btn ghost small">★ Видео</button>
+            <button data-phmode="history" class="btn ghost small">История</button>
+            <span class="sep"></span>
+            <button data-phkind="all" class="btn ghost small">Все</button>
+            <button data-phkind="2d" class="btn ghost small">2D</button>
+            <button data-phkind="vr" class="btn ghost small">VR</button>
+            <button id="btnPhFresh" class="btn ghost small" title="Новая подборка «Для вас»">↻</button>
+            <form id="phSearch" class="phsearch"><input id="phQ" placeholder="Поиск на Pornhub" autocomplete="off"></form>
+            <button id="btnPhJobs" class="btn small" title="Загрузки">⬇ Загрузки</button>
+          </span>
+          <span id="recBar" class="recbar" hidden>
+            <button data-rec="vr" class="btn ghost small">VR-видео</button>
+            <button data-rec="flat" class="btn ghost small">Плоские</button>
+            <button id="btnRecNew" class="btn small" title="Другая случайная подборка">↻ Другие</button>
+            <button id="btnRecRescan" class="btn ghost small" title="Заново прочитать список видео с Диска (обычно раз в 6 часов)">Обновить список</button>
+          </span>
           <button id="btnClearHist" class="btn ghost small" hidden>Очистить историю</button>
           <button id="btnPickLocal" class="btn small" hidden>
             <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 9.5v5l4-2.5Z"/></svg><span>Выбрать видео…</span>
@@ -86,6 +119,7 @@
         </div>
       </div>
 
+      <div id="phProf" class="phprof" hidden></div>
       <div id="list" class="grid"></div>
       <div id="listStatus" class="status"></div>
       <button id="btnMore" class="btn ghost more" hidden>Показать ещё</button>
