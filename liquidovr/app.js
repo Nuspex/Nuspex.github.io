@@ -815,7 +815,11 @@ function phShowJobs() {
       t.textContent = j.title;
       const m = document.createElement('div');
       m.className = 'phjob-m';
-      m.textContent = [j.dest === 'drive' ? 'В Google Диск' : 'На ПК', st[j.status] || j.status, j.error, j.speed, j.eta].filter((x) => x && x !== 'NA').join(' · ');
+      const mb = (b) => (b / 1048576).toFixed(b >= 1048576 * 100 ? 0 : 1);
+      const amount = j.total > 0 && ['downloading', 'uploading'].includes(j.status) ? mb(j.done || 0) + ' из ' + mb(j.total) + ' МБ' : (j.status === 'done' && j.size ? mb(j.size) + ' МБ' : '');
+      const eta = j.eta && j.eta !== 'NA' && ['downloading', 'uploading'].includes(j.status) ? 'осталось ' + j.eta : '';
+      const step = j.dest === 'drive' ? (j.status === 'downloading' ? 'Шаг 1 из 2: скачивается на ПК' : j.status === 'uploading' ? 'Шаг 2 из 2: загружается в Google Диск' : j.status === 'done' ? 'Готово: в Google Диске, с ПК удалено' : st[j.status] || j.status) : st[j.status] || j.status;
+      m.textContent = [j.dest === 'drive' ? 'В Google Диск' : 'На ПК', step, amount, j.speed && j.speed !== 'NA' ? j.speed.replace('MiB/s', ' МБ/с') : '', eta, j.error].filter((x) => x).join(' · ');
       const bar = document.createElement('i');
       bar.className = 'phjob-bar';
       bar.style.setProperty('--p', Math.round((j.progress || 0) * 100) + '%');
