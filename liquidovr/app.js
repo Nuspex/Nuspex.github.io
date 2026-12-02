@@ -785,6 +785,15 @@ async function phDownload(f, dest) {
     phShowJobs();
   } catch (e) { flash(e.message, true); }
 }
+// Ссылка с сайта → скачать на ПК и сразу загрузить в выбранную папку Google Диска
+async function phDownloadLink() {
+  const url = await org.promptText({ title: 'Скачать по ссылке в Google Диск', hint: 'Ссылка на видео Pornhub или ePorner', ok: 'Дальше' });
+  if (!url) return;
+  let m = url.match(/viewkey=([A-Za-z0-9]+)/), site = 'ph';
+  if (!m) { m = url.match(/eporner\.com\/(?:video-|hd-porn\/)([A-Za-z0-9]+)/); site = 'ep'; }
+  if (!m) { flash('Не похоже на ссылку Pornhub или ePorner', true); return; }
+  await phDownload({ id: site + ':' + m[1], ph: { id: m[1] } }, 'drive');
+}
 let phJobsTimer = null;
 function phShowJobs() {
   const box = $('#phJobs');
@@ -3934,6 +3943,7 @@ function bindUI() {
   $('#phSearch').onsubmit = (e) => { e.preventDefault(); PH.q = $('#phQ').value.trim(); phSetMode('search'); };
   $('#btnPhFresh').onclick = () => { PH.fresh = true; phSetMode(PH.mode === 'fromstars' ? 'fromstars' : 'foryou'); };
   $('#btnPhJobs').onclick = () => phShowJobs();
+  $('#btnPhLink').onclick = () => phDownloadLink();
   $('#phJobsClose').onclick = () => { $('#phJobs').hidden = true; };
   $('#btnRecNew').onclick = () => loadList(true);
   $('#btnRecRescan').onclick = () => loadList('force');
